@@ -1,4 +1,6 @@
-"""Configuration for the transformer model (V4: TP + SP + pipeline parallel)."""
+"""Configuration for the transformer model (V5: TP + SP + pipeline + MoE)."""
+
+from __future__ import annotations
 
 import math
 from dataclasses import dataclass
@@ -24,9 +26,23 @@ class TransformerConfig:
     dropout: float = 0.1
     pad_token_id: int = 0
     rope_theta: float = 10000.0
+    init_std: float = 0.02
     tensor_model_parallel_size: int = 1
     pipeline_model_parallel_size: int = 1
     sequence_parallel: bool = False
+
+    # --- Mixture of experts (no expert parallelism in this chapter) --------- #
+    # When ``num_moe_experts`` is None the model is dense (the original MLP).
+    num_moe_experts: int | None = None
+    moe_router_topk: int = 2
+    # Hidden size of each expert's FFN. Defaults to ``d_ff`` (set in __post_init__).
+    moe_ffn_hidden_size: int | None = None
+    moe_router_score_function: str = "softmax"  # "softmax" or "sigmoid"
+    moe_router_pre_softmax: bool = False
+    moe_aux_loss_coeff: float = 1e-2
+    moe_z_loss_coeff: float | None = None
+    # 1 -> every layer is MoE; N -> every Nth layer is MoE (the rest stay dense).
+    moe_layer_freq: int = 1
 
     def __post_init__(self) -> None:
         if self.d_model % self.num_heads != 0:
@@ -70,6 +86,24 @@ class TransformerConfig:
                 f"tensor_model_parallel_size ({tp})"
             )
 
+        if self.num_moe_experts is not None:
+            if self.num_moe_experts < 1:
+                raise ValueError("num_moe_experts must be >= 1 (or None for a dense model)")
+            if self.moe_ffn_hidden_size is None:
+                self.moe_ffn_hidden_size = self.d_ff
+            if not 1 <= self.moe_router_topk <= self.num_moe_experts:
+                raise ValueError(
+                    f"moe_router_topk ({self.moe_router_topk}) must be in "
+                    f"[1, num_moe_experts ({self.num_moe_experts})]"
+                )
+            if self.moe_ffn_hidden_size % tp != 0:
+                raise ValueError(
+                    f"moe_ffn_hidden_size ({self.moe_ffn_hidden_size}) must be divisible "
+                    f"by tensor_model_parallel_size ({tp})"
+                )
+            if self.moe_layer_freq < 1:
+                raise ValueError("moe_layer_freq must be >= 1")
+
     @property
     def d_head(self) -> int:
         return self.d_model // self.num_heads
@@ -93,3 +127,9 @@ class TransformerConfig:
         """Transformer blocks built on the current pipeline stage."""
         pp = mpu.get_pipeline_model_parallel_world_size()
         return self.num_layers // pp
+
+    def is_moe_layer(self, global_layer_idx: int) -> bool:
+        """Whether the layer at ``global_layer_idx`` (0-based) uses experts."""
+        if self.num_moe_experts is None:
+            return False
+        return global_layer_idx % self.moe_layer_freq == 0

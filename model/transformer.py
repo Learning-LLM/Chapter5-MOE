@@ -58,15 +58,17 @@ class Transformer(nn.Module):
             )
             self.embed_dropout = nn.Dropout(config.dropout)
 
+        # This stage owns a contiguous slice of the global layer stack; offset by
+        # the pipeline rank so MoE-layer placement (config.is_moe_layer) is
+        # computed against the *global* layer index.
+        layer_offset = mpu.get_pipeline_model_parallel_rank() * config.num_layers_per_stage
         self.blocks = nn.ModuleList(
             [
                 TransformerBlock(
-                    d_model=config.d_model,
-                    num_heads=config.num_heads,
-                    d_ff=config.d_ff,
-                    dropout=config.dropout,
+                    config,
+                    is_moe=config.is_moe_layer(layer_offset + i),
                 )
-                for _ in range(config.num_layers_per_stage)
+                for i in range(config.num_layers_per_stage)
             ]
         )
 

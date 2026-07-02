@@ -82,6 +82,55 @@ def parse_args() -> argparse.Namespace:
         help="Shard activations along sequence inside each TP group (requires TP > 1).",
     )
 
+    # --- Mixture of experts (no expert parallelism in this chapter) --------- #
+    parser.add_argument(
+        "--num-moe-experts",
+        type=int,
+        default=None,
+        help="Number of experts per MoE layer. Omit for a dense (MLP) model.",
+    )
+    parser.add_argument(
+        "--moe-router-topk",
+        type=int,
+        default=2,
+        help="Experts each token is routed to.",
+    )
+    parser.add_argument(
+        "--moe-ffn-hidden-size",
+        type=int,
+        default=None,
+        help="FFN hidden size of each expert (defaults to --d-ff).",
+    )
+    parser.add_argument(
+        "--moe-router-score-function",
+        choices=["softmax", "sigmoid"],
+        default="softmax",
+        help="Score function applied to router logits.",
+    )
+    parser.add_argument(
+        "--moe-router-pre-softmax",
+        action="store_true",
+        help="Softmax over all experts before top-k (vs. over the top-k only).",
+    )
+    parser.add_argument(
+        "--moe-aux-loss-coeff",
+        type=float,
+        default=1e-2,
+        help="Load-balancing auxiliary loss coefficient (0 disables it).",
+    )
+    parser.add_argument(
+        "--moe-z-loss-coeff",
+        type=float,
+        default=None,
+        help="Router z-loss coefficient (None disables it).",
+    )
+    parser.add_argument(
+        "--moe-layer-freq",
+        type=int,
+        default=1,
+        help="1 = every layer is MoE; N = every Nth layer is MoE.",
+    )
+
     parser.add_argument("--num-steps", type=int, default=1000)
     parser.add_argument(
         "--batch-size",
@@ -108,6 +157,16 @@ def main() -> None:
 
     if args.sequence_parallel and args.tensor_model_parallel_size <= 1:
         raise SystemExit("--sequence-parallel requires --tensor-model-parallel-size > 1")
+    if args.num_moe_experts is not None and args.sequence_parallel:
+        # The experts run on each TP rank's local tokens and combine their FFN
+        # shards with an all-reduce; under sequence parallelism each rank holds a
+        # *different* sequence shard, so that all-reduce would mix tokens. MoE +
+        # sequence parallel needs an explicit token all-gather (the "allgather"
+        # dispatcher) which we leave for a later chapter.
+        raise SystemExit(
+            "--num-moe-experts is not supported together with --sequence-parallel in "
+            "this chapter (use plain tensor/data/pipeline parallelism)."
+        )
     if args.sequence_parallel and args.seq_len % args.tensor_model_parallel_size != 0:
         raise SystemExit(
             f"--seq-len ({args.seq_len}) must be divisible by "
@@ -170,7 +229,22 @@ def main() -> None:
             tensor_model_parallel_size=args.tensor_model_parallel_size,
             pipeline_model_parallel_size=args.pipeline_model_parallel_size,
             sequence_parallel=args.sequence_parallel,
+            num_moe_experts=args.num_moe_experts,
+            moe_router_topk=args.moe_router_topk,
+            moe_ffn_hidden_size=args.moe_ffn_hidden_size,
+            moe_router_score_function=args.moe_router_score_function,
+            moe_router_pre_softmax=args.moe_router_pre_softmax,
+            moe_aux_loss_coeff=args.moe_aux_loss_coeff,
+            moe_z_loss_coeff=args.moe_z_loss_coeff,
+            moe_layer_freq=args.moe_layer_freq,
         )
+        if is_main_process() and args.num_moe_experts is not None:
+            print(
+                f"MoE: {args.num_moe_experts} experts, top-{args.moe_router_topk}, "
+                f"every {args.moe_layer_freq} layer(s), "
+                f"aux_loss_coeff={args.moe_aux_loss_coeff}",
+                flush=True,
+            )
         if is_main_process() and config.vocab_size != dataset.vocab_size:
             print(
                 f"Padded vocab {dataset.vocab_size} -> {config.vocab_size} "

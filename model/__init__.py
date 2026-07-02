@@ -11,6 +11,13 @@ from .mappings import (
     scatter_to_tensor_model_parallel_region,
 )
 from .mlp import MLP
+from .moe import (
+    Experts,
+    MoEAuxLossAutoScaler,
+    MoELayer,
+    TopKRouter,
+    collect_aux_losses_for_logging,
+)
 from .random import (
     get_rng_tracker,
     model_parallel_manual_seed,
@@ -49,15 +56,20 @@ from .transformer_block import TransformerBlock
 
 __all__ = [
     "ColumnParallelLinear",
+    "Experts",
     "MLP",
+    "MoEAuxLossAutoScaler",
+    "MoELayer",
     "MultiHeadAttention",
     "RowParallelLinear",
     "RotaryEmbedding",
     "SequenceParallelLayerNorm",
+    "TopKRouter",
     "Transformer",
     "TransformerBlock",
     "TransformerConfig",
     "apply_rotary_emb",
+    "collect_aux_losses_for_logging",
     "destroy_model_parallel",
     "forward_backward_pipelining_without_interleaving",
     "gather_from_sequence_parallel_region",

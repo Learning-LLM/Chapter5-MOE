@@ -25,6 +25,7 @@ import torch.nn.functional as F
 from torch.utils.data import DataLoader, DistributedSampler
 
 from model import parallel_state as mpu
+from model.moe import MoEAuxLossAutoScaler, collect_aux_losses_for_logging
 from model.pipeline_parallel import forward_backward_pipelining_without_interleaving
 from model.transformer import Transformer
 
@@ -230,6 +231,7 @@ def _train_single_stage(
     epoch = 0
     t0 = time.time()
     running_loss = torch.zeros((), device=device)
+    running_aux = 0.0
     running_tokens = 0
 
     while step < args.num_steps:
@@ -254,6 +256,13 @@ def _train_single_stage(
                 logits = model(input_ids)
                 loss = _cross_entropy(logits, labels)
 
+            # The MoE aux loss is not added to `loss`; its gradient is injected
+            # during backward by MoEAuxLossAutoScaler. The scale it injects must
+            # match the gradient the main loss starts backward with: the fp16
+            # GradScaler scale, or 1.0 for bf16/fp32.
+            aux_scale = scaler.get_scale() if scaler.is_enabled() else 1.0
+            MoEAuxLossAutoScaler.set_loss_scale(torch.tensor(aux_scale, device=device))
+
             if scaler.is_enabled():
                 scaler.scale(loss).backward()
                 scaler.unscale_(optimizer)
@@ -267,6 +276,10 @@ def _train_single_stage(
                 torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
                 optimizer.step()
 
+            aux_losses = collect_aux_losses_for_logging()
+            if aux_losses:
+                running_aux += torch.stack(aux_losses).mean().item()
+
             running_loss += loss.detach() * labels.numel()
             running_tokens += labels.numel()
 
@@ -276,15 +289,20 @@ def _train_single_stage(
                 avg_loss = (global_loss / max(1, running_tokens)).item()
                 elapsed = time.time() - t0
                 tok_per_sec = global_tokens / max(elapsed, 1e-6)
+                aux_str = (
+                    f"aux {running_aux / args.log_every:.4f} | " if running_aux else ""
+                )
                 _log(
                     f"step {step + 1:>6d}/{args.num_steps} | "
                     f"loss {avg_loss:.4f} | "
                     f"ppl {math.exp(min(avg_loss, 20)):.2f} | "
+                    f"{aux_str}"
                     f"lr {lr:.2e} | "
                     f"{tok_per_sec:,.0f} tok/s (global, {dp_world_size} DP × "
                     f"{world_size // dp_world_size} TP = {world_size} ranks)"
                 )
                 running_loss.zero_()
+                running_aux = 0.0
                 running_tokens = 0
                 t0 = time.time()
 
@@ -371,6 +389,11 @@ def _train_pipeline(
     running_loss = torch.zeros(1, device=device)
     logged_steps = 0
 
+    # The pipeline path uses bf16 (no GradScaler) and scales each micro-batch
+    # loss by 1/num_microbatches, so the main backward starts with that grad.
+    # The MoE aux loss gradient (injected by MoEAuxLossAutoScaler) must match.
+    MoEAuxLossAutoScaler.set_loss_scale(torch.tensor(1.0 / num_microbatches, device=device))
+
     for step in range(args.num_steps):
         lr = _lr_at(step, args)
         _set_lr(optimizer, lr)
@@ -391,6 +414,9 @@ def _train_pipeline(
         sync_gradients(model)
         torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
         optimizer.step()
+
+        # Drain the per-step MoE aux-loss values so the tracker does not grow.
+        collect_aux_losses_for_logging()
 
         # Average the per-micro-batch loss, then average across DP replicas (a
         # collective over the *data-parallel* communicator, separate from the
