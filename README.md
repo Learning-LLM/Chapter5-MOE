@@ -338,44 +338,152 @@ split sizes that tell the experts loop where each expert's block ends.
 
 ## Part 7 — Load balancing: the auxiliary loss
 
-Left alone, a router collapses: it learns to love a few experts and starve the
-rest. The fix is the **Switch-Transformer load-balancing loss**
-([`switch_load_balancing_loss_func`](model/moe/moe_utils.py)):
+Left alone, a router **collapses**: it learns to love a few experts and starve
+the rest. Those idle experts are wasted capacity. The fix is the
+**Switch-Transformer load-balancing auxiliary loss**
+([`switch_load_balancing_loss_func`](model/moe/moe_utils.py)) — a small extra
+term that trains *only the gate*, nudging it toward an even split across
+experts. The main cross-entropy loss still drives language modeling; aux loss
+handles routing balance.
+
+### The formula
+
+For one MoE layer with `E` experts, `T` tokens in the forward pass, and top-`k`
+routing:
 
 ```
-aux = coeff · E · Σ_i  f_i · P_i
+L_aux = α · E · Σᵢ  fᵢ · Pᵢ
 ```
 
-where `f_i` is the **fraction of tokens** dispatched to expert `i` and `P_i` is
-the **mean router probability** given to expert `i`. It is minimized when both
-are uniform (`1/E`), nudging the router toward an even split. (An optional
-**z-loss** keeps the logits small for numerical stability.)
+| Symbol | Config / code name | Meaning |
+| --- | --- | --- |
+| `α` | `moe_aux_loss_coeff` (default `1e-2`) | Scales how hard we push for balance |
+| `E` | `num_moe_experts` | Number of experts in this layer |
+| `fᵢ` | derived from `tokens_per_expert` | Fraction of **routed slots** sent to expert `i` |
+| `Pᵢ` | derived from dense `scores` | Mean router **score** for expert `i` across all tokens |
 
-### The clever part: how the aux loss trains the router
+**Why the product `fᵢ · Pᵢ`?** Collapse happens when *both* the discrete
+routing (`fᵢ` skewed) and the soft probabilities (`Pᵢ` skewed) concentrate on
+the same few experts. Multiplying them penalizes that agreement. When routing is
+perfectly uniform, `fᵢ = Pᵢ = 1/E` for every expert, so the inner sum is
+`E · (1/E)² = 1/E` and the whole expression (before `α`) equals **1.0** — that
+is the number you want to see in the training log.
 
-The aux loss is **not** added to the scalar training loss. Instead
-[`MoEAuxLossAutoScaler`](model/moe/moe_utils.py) attaches it to the `probs`
-tensor — which *is* on the path to the model output:
+### How each term is computed
+
+All of this runs inside [`TopKRouter._apply_aux_loss`](model/moe/router.py) on
+every forward pass (training only).
+
+**1. Dense scores `scores[t, i]`** — the aux loss uses the router's probability
+mass over *all* `E` experts, not just the sparse top-`k` combine weights.
+[`compute_aux_loss_scores`](model/moe/moe_utils.py) recomputes a dense
+softmax (or sigmoid) over the full logit vector:
+
+```python
+scores, aux_routing_map = compute_aux_loss_scores(logits, topk, score_function)
+# scores: (T, E)   — P_{t,i} for every token t and expert i
+```
+
+**2. `Pᵢ` — mean score for expert `i`**
+
+```
+Pᵢ = (1/T) · Σₜ  scores[t, i]
+```
+
+In code, `scores.sum(dim=0)` gives `T · Pᵢ` for each expert.
+
+**3. `fᵢ` — fraction of routed slots to expert `i`**
+
+Each token picks `k` experts, so there are `T · k` routed slots in total.
+`tokens_per_expert[i]` counts how many of those slots land on expert `i` (from
+the boolean routing mask):
+
+```
+fᵢ = tokens_per_expert[i] / (T · k)
+```
+
+**4. Combine into a scalar** — [`switch_load_balancing_loss_func`](model/moe/moe_utils.py)
+implements the formula directly; the `topk` and `T²` factors in the code cancel
+to give exactly `L_aux = α · E · Σᵢ fᵢ · Pᵢ`.
+
+### Per layer vs aggregate
+
+| | What happens |
+| --- | --- |
+| **Computation** | **Per MoE layer.** Every [`TopKRouter`](model/moe/router.py) in every [`MoELayer`](model/moe/moe_layer.py) computes its own `L_aux` from that layer's tokens. |
+| **Backprop** | **Per layer, independent.** Each layer injects its own aux gradient into its own gate weights. There is no single summed aux tensor across layers. |
+| **Logging** | **Mean across layers.** Each layer calls [`save_aux_loss_for_logging`](model/moe/moe_utils.py); the trainer drains the list once per step and averages: `torch.stack(aux_losses).mean()`. |
+| **Which layers?** | Controlled by `moe_layer_freq` (default `1` = every block is MoE). With `moe_layer_freq = 2`, only every other transformer block is MoE and contributes an aux value. |
+
+### How the aux loss trains the router (without touching the CE loss)
+
+You might expect:
+
+```python
+loss = ce_loss + aux_loss   # add aux to the scalar loss?
+loss.backward()
+```
+
+That would work mathematically, but this repo does something equivalent via
+[`MoEAuxLossAutoScaler`](model/moe/moe_utils.py):
 
 ```python
 probs = MoEAuxLossAutoScaler.apply(probs, aux_loss)   # identity in forward
 ```
 
-In the **backward** pass, this node emits a gradient of
-`main_loss_backward_scale` for `aux_loss`, which kicks off `aux_loss`'s own
-backward into the gate. Because `probs` feeds the layer output on **every**
-pipeline stage, the aux-loss gradient rides along the normal backward — no change
-to the loss function, no change to the pipeline schedule, works under DP/TP/PP
-alike. The trainer just sets the scale to match the main loss's backward grad
-(`1.0` for bf16, the GradScaler scale for fp16, `1/num_microbatches` for the
-pipeline path) and logs the raw balance metric:
+**Forward:** `probs` is unchanged — expert outputs and CE loss see the same
+values as before.
+
+**Backward:** when `ce_loss.backward()` reaches this node, two things happen:
+
+1. The normal CE gradient flows through `probs` into the gate (combine weights
+   affect the layer output).
+2. The autoscaler emits a gradient of `main_loss_backward_scale` into
+   `aux_loss`, kicking off a *separate* backward through the dense scores into
+   the gate.
+
+The router therefore receives gradients from **both** CE and aux; they
+accumulate on the gate weights, same as if you had written `ce_loss + aux_loss`
+(with the scale set correctly).
+
+**Why not just add it to `loss`?**
+
+1. **Pipeline parallelism** — aux is computed inside each MoE layer on that
+   pipeline stage. Because `probs` is on the path to the layer output, the aux
+   gradient rides the ordinary backward through each stage. No extra cross-stage
+   plumbing, no change to the 1F1B schedule.
+2. **Clean logging** — `loss` and `ppl` in the trainer are pure cross-entropy.
+   `aux` is a separate routing-health metric.
+3. **Distributed training** — works under DP / TP / PP without gathering aux
+   losses across ranks.
+
+The trainer sets `main_loss_backward_scale` to match the gradient the main loss
+starts with (`1.0` for bf16/fp32, the GradScaler scale for fp16,
+`1/num_microbatches` for the pipeline path) so the injected aux gradient has the
+correct magnitude.
+
+### Reading the log line
 
 ```
 step     20/500 | loss 9.87 | ppl 19387 | aux 1.04 | lr 6.0e-05 | 210,000 tok/s ...
 ```
 
-An `aux` near **1.0** means well-balanced (perfectly uniform routing gives
-exactly `1.0`); a large value means the router is collapsing.
+| Field | Meaning |
+| --- | --- |
+| `loss` / `ppl` | Cross-entropy only (aux is **not** included) |
+| `aux` | `L_aux / α` averaged across MoE layers — the balance metric |
+| `aux ≈ 1.0` | Well-balanced routing |
+| `aux ≫ 1.0` | Collapse — a few experts dominate |
+| `aux ≪ 1.0` | Unusual; often a very small batch or routing edge case |
+
+Disable aux entirely with `--moe-aux-loss-coeff 0`.
+
+### Optional z-loss
+
+Separate from load balancing: the **z-loss** (ST-MoE) penalizes large router
+logits for numerical stability. It uses the same [`MoEAuxLossAutoScaler`](model/moe/moe_utils.py)
+pattern, attached to `logits` instead of `probs`, and is controlled by
+`moe_z_loss_coeff`.
 
 ---
 
